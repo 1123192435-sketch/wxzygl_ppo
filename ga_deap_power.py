@@ -1,0 +1,199 @@
+from deap import creator, base, tools, algorithms
+from numpy import *
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import random
+import math
+import scipy
+import xlrd
+import time
+import util
+import myutil
+
+dertaT = 30
+# Satellite segment parameter
+lonS = 20  # [deg] 卫星经度
+latS = 0  # [deg] 卫星纬度，赤道上方
+altS = 35786  # [km],卫星轨道高度GEO
+f = 20  # GHz，ka工作频段
+Band_tot = 500  # MHZ, 系统总的可用带宽
+#  fai_b=1      # [deg] ,波宽为1°
+Ant_Type = 'ITU-R S672-4 Circular'  # GEO卫星，圆形单馈源天线'ITU-R S672-4 Circular', 'ATaD_p389_n1'
+# G_T = 52  # dBi，卫星天线发射功率增益
+L_F = 92.45 + 20 * math.log10(altS * f)  # dB 自由空间传输损耗----值约209.54
+# Ground segment parameter
+R = 6400  # Km 地球半径
+G_R = 41.7  # dB , 地面终端接收天线增益
+Pth = -110  # dBm ,终端的功率阈值
+radius = 350  # [km],beam radius
+# color = 4  # 多波束频率复用因子
+C2N_Max = 15  # dB
+OBO = 5
+# LinkGain = G_T + G_R - L_F  # 单位：dB，卫星链路的功率增益系数
+NB = 1.412537545 * 1e-12  # dBW 噪声功率
+N0 = 4.14 * 1e-21  # 功率谱密度
+Ptot = 1700  # w卫星总功率
+limitP = 100  # 单波束功率限制
+Nb = 37  # 卫星波束数量
+# linkbudget = 2.8741236388314805 * 10 ** (-9)
+linkbudget = 8.247768733436397e-13
+# power = np.ones(Nb) * 2000 / 37
+
+starttime = time.time()
+BandCodes=np.ones(37)
+bandBase=[]
+twta_band_num=1
+band_limitation= 1
+total_power_limitation= 2000
+single_power_limitation= 100
+
+#功率分配 全频段复用
+
+def DrawDemandAndOffer(Traffic_demand, Traffic_offer):
+    index = np.arange(Nb)
+    fig = plt.figure(figsize=(12, 9))  # 画出各波束的容量图
+    bar_width = 0.3
+    ax = fig.add_subplot(111)
+    bar_width = 0.3
+    ax.set_xlim(-0.3, Nb + 0.3)
+    plt.bar(index, Traffic_demand, bar_width, color='y', label='Traffic_demand')
+    plt.bar(index + 0.3, Traffic_offer, bar_width, color='b', label='Traffic_offer', hatch='//')
+    plt.xlabel('beam', fontsize=16)
+    plt.ylabel('Capacity', fontsize=16)
+    plt.legend(loc=0)
+    plt.show()
+
+
+'''---------------------------------------demand----------------------------------------------'''
+beamPos = myutil.beamLocation(radius, 3)
+# print("beamPos:",beamPos)
+distance = myutil.beamDis(beamPos=beamPos, beamQt=Nb)
+
+# demand = np.array(transpose(excel2m("./915-2.xls")))
+# Traffic_demand = 3*demand[2]
+
+
+mat_data = scipy.io.loadmat('requests/request_4800.mat')  # 替换为您的MAT文件路径
+# 获取数据矩阵
+data_matrix = mat_data['request_4800']  # 替换为您在MAT文件中的变量名
+print("data_matrix.shape=",data_matrix.shape)
+
+Traffic_demand = 2*data_matrix[:,900]
+# Traffic_demand = Traffic_demand.tolist()
+# print(type(Traffic_demand))
+print("distance=", distance)
+print("Traffic_demand=",Traffic_demand)
+print("sum(Traffic_demand)=",sum(Traffic_demand))
+
+def demo_func(x):
+    bandCodes = np.ones(Nb)
+    beampower = np.zeros(Nb)
+    Pu = np.zeros(Nb)
+    Po = np.zeros(Nb)
+    for i in range(Nb):
+        beampower[i] = x[i]
+    # print("bandCodes=",bandCodes)
+    # print("beampower=",beampower)
+    interFactor = myutil.calculateInterFactor(beamQt=Nb, bandCodes=bandCodes, twta_band_num=twta_band_num,bandBase=bandBase)
+    reInterference = myutil.calculateInterference(beamQt=Nb, beamPower=beampower, beamDistance=distance,
+                                                interFactor=interFactor)
+    band = myutil.getBand(bandCodes, twta_band_num=twta_band_num, bandBase=bandBase, bandInterval=500)
+    SINR = myutil.calculateSINR(linkbudget, reInterference, beampower, N0, band)
+    Traffic_offer = myutil.capacityOffer(SINR, band) / (10 ** 6)    #返回值单位为Mbps
+    for i in range(Nb):
+        if (Traffic_demand[i] > Traffic_offer[i]):
+            Pu[i] = Traffic_demand[i] - Traffic_offer[i]
+        if (Traffic_demand[i] < Traffic_offer[i]):
+            Po[i] = Traffic_offer[i] - Traffic_demand[i]
+    USC = sum(Pu)
+    OPC = sum(Po)
+    # fitness = OPC + USC
+    fitness =(OPC + USC)/sum(Traffic_demand)
+    return fitness
+
+def eval(individual):
+    # print("individual_beforeeval=",individual)
+    for i in range(Nb):
+        if individual[i] > single_power_limitation:
+            individual[i] = random.uniform(0, single_power_limitation)
+        if individual[i] <= 0:
+            individual[i] = random.uniform(0, single_power_limitation)
+
+    if sum(individual[0:Nb]) > total_power_limitation:
+        for i in range (Nb):
+            individual[i] = math.floor(individual[i] * total_power_limitation / sum(individual[0:Nb]))
+    # print("individual_aftereval=",individual)
+    return demo_func(individual),
+
+
+# 创建一个新的适应度类，用于最小化问题
+creator.create("FitnessMin", base.Fitness, weights=(-1.0,))
+# 创建一个新的个体类，包含上面创建的适应度类作为一个属性
+creator.create("Individual", list, fitness=creator.FitnessMin)
+
+
+
+# 在工具箱中注册评估函数
+toolbox = base.Toolbox()
+toolbox.register("evaluate", eval)
+
+def init_individual(icls, size, pmin, pmax):
+    part = [random.uniform(pmin, pmax) for _ in range(size)]
+    return icls(part)
+
+def init_population(pcls, ind_init, n):
+    return pcls(ind_init() for _ in range(n))
+
+toolbox.register("individual", init_individual, creator.Individual, size=Nb, pmin=0, pmax=single_power_limitation)
+toolbox.register("population", init_population, list, toolbox.individual)
+
+toolbox.register("select", tools.selTournament, tournsize=3)
+toolbox.register("mate", tools.cxTwoPoint)
+toolbox.register("mutate", tools.mutUniformInt, low=0, up=single_power_limitation, indpb=0.05)
+
+# 初始化种群
+pop = toolbox.population(n=500)
+
+# 定义统计函数
+stats = tools.Statistics(key=lambda ind: ind.fitness.values)
+stats.register("avg", np.mean)
+stats.register("std", np.std)
+stats.register("min", np.min)
+stats.register("max", np.max)
+
+# 运行遗传算法
+pop, logbook = algorithms.eaSimple(pop, toolbox, cxpb=0.9, mutpb=0.1, ngen=80, stats=stats, verbose=True)
+
+# 打印最优解
+best_ind = tools.selBest(pop, 1)[0]
+print("Best individual is %s, %s" % (best_ind, best_ind.fitness.values))
+best_beampower = best_ind[0:Nb]
+interFactorx = myutil.calculateInterFactor(beamQt=Nb, bandCodes=BandCodes, twta_band_num=twta_band_num,bandBase=bandBase)
+reInterferencex = myutil.calculateInterference(beamQt=Nb, beamPower=best_beampower, beamDistance=distance,
+                                             interFactor=interFactorx)
+bandx =myutil.getBand(BandCodes, twta_band_num=twta_band_num, bandBase=bandBase, bandInterval=500)
+SINRx = myutil.calculateSINR(linkbudget, reInterferencex, best_beampower, N0, bandx)
+Traffic_offerx = myutil.capacityOffer(SINRx, bandx) / (10 ** 6)
+endtime = time.time()
+print("best_beampower=",best_beampower)
+DrawDemandAndOffer(Traffic_demand, Traffic_offerx)
+print("Traffic_offerx=",Traffic_offerx)
+print("Time:", endtime - starttime)
+
+
+def DrawBestfitness():
+    # 从logbook中提取每一代最优个体的适应度值
+    best_fitnesses = [log['min'] for log in logbook]
+    # 创建一个新的图形
+    plt.figure()
+    # 绘制最优个体的适应度值的变化曲线
+    plt.plot(best_fitnesses, '-')
+    # 设置图形的标题和坐标轴标签
+    plt.title("Evolution of the best fitness")
+    plt.xlabel("Generation")
+    plt.ylabel("Best Fitness")
+    # 显示图形
+    plt.show()
+
+DrawBestfitness()

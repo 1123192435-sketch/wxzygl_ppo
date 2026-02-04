@@ -1,0 +1,129 @@
+import torch
+
+from envs import PowerAllocationEnv
+from stable_baselines3 import PPO
+from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import myutil
+import time
+# 环境参数
+Nb = 37  # 波束数量
+single_power_limitation = 100
+total_power_limitation = 2000
+bandBase = []
+twta_band_num = 1
+bandInterval = 500
+linkbudget = 8.247768733436397e-13
+N0 = 4.14 * 1e-21  # 噪声功率谱密度
+
+df = pd.read_csv('data/dataset_p_train.csv')
+data_matrix = df.loc[:,'Traffic_demand_1':'Traffic_demand_37'].values
+
+
+# 波束位置计算
+beamPos = myutil.beamLocation(350, 3)
+distance = myutil.beamDis(beamPos=beamPos, beamQt=Nb)
+
+# 创建环境
+env = PowerAllocationEnv()
+
+# 包装环境以支持向量化
+vec_env = DummyVecEnv([lambda: env])
+
+# 使用 VecNormalize 对观察空间和奖励进行归一化
+vec_env = VecNormalize(vec_env, norm_obs=True, norm_reward=True, clip_obs=10.0)
+
+# 创建 PPO 模型
+policy_kwargs = dict(
+    net_arch=[dict(pi=[256, 256], vf=[256, 256])],
+    activation_fn=torch.nn.Tanh
+)
+# === 训练 PPO 智能体 ===
+model = PPO("MlpPolicy", env, verbose=1,
+            learning_rate=1e-4, n_steps=1024, batch_size=64,
+            n_epochs=10, gamma=0.98, gae_lambda=0.95, clip_range=0.2
+            , policy_kwargs=policy_kwargs,)
+
+# 训练模型
+model.learn(total_timesteps=100000)
+
+# 保存模型和归一化器
+model.save("ppo_power_allocation_normalized")
+vec_env.save("vec_normalize.pkl")
+
+
+
+# 测试模型
+# 加载归一化器
+vec_env = VecNormalize.load("vec_normalize.pkl", DummyVecEnv([lambda: env]))
+
+# 加载模型
+model = PPO.load("ppo_power_allocation_normalized")
+model.set_env(vec_env)
+
+# 初始化环境
+observation, _ = env.reset()
+buffer = np.zeros(Nb)
+
+
+def DrawDemandAndOffer(Traffic_demand, Traffic_offer):
+    """绘制每个波束的容量供需图"""
+    index = np.arange(Nb)
+    plt.figure(figsize=(12, 6))
+    plt.bar(index, Traffic_demand, width=0.3, color='orange', label='Traffic Demand')
+    plt.bar(index + 0.3, Traffic_offer, width=0.3, color='blue', label='Traffic Offer')
+    plt.xlabel("Beam Index")
+    plt.ylabel("Capacity (Mbps)")
+    plt.legend()
+    plt.title("Beam Traffic Demand vs Offer")
+    plt.grid(True)
+    plt.show()
+
+
+for i in range(data_matrix.shape[0]):
+    Traffic_demand =  data_matrix[i, :]
+
+    # 使用训练好的模型预测动作
+    action, _ = model.predict(observation)
+    observation, reward, terminated, truncated, _ = env.step(action)
+    print(f"Time step {i}, Reward: {reward:.4f}")
+
+    # 提取功率动作
+    power = action.copy()*single_power_limitation
+    if power.sum() > total_power_limitation:
+        power = power * total_power_limitation / power.sum()
+
+    BandCodes = np.ones(Nb)  # 固定频带编码
+
+    # 计算链路性能
+    interFactor = myutil.calculateInterFactor(Nb, BandCodes, twta_band_num, bandBase)
+    reInterference = myutil.calculateInterference(Nb, power, distance, interFactor)
+    band = myutil.getBand(BandCodes, twta_band_num, bandBase, bandInterval)
+    SINR = myutil.calculateSINR(linkbudget, reInterference, power, N0, band)
+    Traffic_offer = myutil.capacityOffer(SINR, band) / 1e6  # 单位转为 Mbps
+
+    # 缓存和丢包处理
+    Pu, Po = np.zeros(Nb), np.zeros(Nb)
+    Traffic_demand += buffer
+    for j in range(Nb):
+        if Traffic_demand[j] > Traffic_offer[j]:
+            Pu[j] = Traffic_demand[j] - Traffic_offer[j]
+            buffer[j] = Pu[j]
+            if buffer[j] > 300:
+                buffer[j] = 300  # 超过限制丢包
+        else:
+            Po[j] = Traffic_offer[j] - Traffic_demand[j]
+            buffer[j] = 0
+
+    USC = Pu.sum()
+    OPC = Po.sum()
+    print(f"Unserved: {USC:.2f}, Overserved: {OPC:.2f}")
+
+    # 绘图展示每时隙容量匹配情况
+    # DrawDemandAndOffer(Traffic_demand, Traffic_offer)
+
+    # 可选延时查看效果
+    time.sleep(1)
